@@ -2,5 +2,5 @@ fastapi
 uvicorn
 requests
 pandas
-dash
-plotly
+dash>=2.17
+plotly>=5.24
