@@ -1,18 +1,26 @@
+import os
+
 import dash
-from dash import dcc, html, Input, Output
+from dash import ctx, dcc, html, Input, Output
 import requests
 import pandas as pd
 import plotly.express as px
 
-API_URL = "http://localhost:8000/earthquakes"
+API_URL = os.environ.get("EARTHQUAKE_API", "http://localhost:8000/earthquakes")
+
+COLUMNS = ["lat", "lon", "depth", "mag", "place", "time", "source"]
 
 # İlk veri çekme
 def get_data(source="all"):
-    r = requests.get(f"{API_URL}?source={source}")
-    df = pd.DataFrame(r.json())
-    if not df.empty:
-        df["time"] = pd.to_datetime(df["time"])
-    return df
+    try:
+        r = requests.get(API_URL, params={"source": source}, timeout=40)
+        r.raise_for_status()
+        df = pd.DataFrame(r.json(), columns=COLUMNS)
+    except requests.RequestException as error:
+        print("API'ye ulaşılamadı:", error)
+        df = pd.DataFrame(columns=COLUMNS)
+    df["time"] = pd.to_datetime(df["time"], format="ISO8601")
+    return df.dropna(subset=["lat", "lon", "mag"]).sort_values("time").reset_index(drop=True)
 
 app = dash.Dash(__name__)
 
@@ -55,8 +63,8 @@ app.layout = html.Div([
         html.Label("Zaman Aralığı"),
         dcc.RangeSlider(
             id="time-slider",
-            min=0, max=len(df)-1,
-            value=[0, len(df)-1],
+            min=0, max=max(len(df)-1, 0),
+            value=[0, max(len(df)-1, 0)],
             marks={
                 i: df.iloc[i]["time"].strftime("%Y-%m-%d")
                 for i in range(0, len(df), max(len(df)//10, 1))
@@ -92,24 +100,29 @@ def update_dashboard(source, place, min_mag, time_range):
         df = df[df["place"] == place]
     df = df[df["mag"] >= min_mag]
     df = df.sort_values("time").reset_index(drop=True)
+    if df.empty:
+        return {}, {}, places, 0, 0, [0, 0], {}
     min_idx, max_idx = 0, len(df)-1
     marks = {
         i: df.iloc[i]["time"].strftime("%Y-%m-%d")
         for i in range(0, len(df), max(len(df)//10, 1))
     } if not df.empty else {}
     # Zaman sliderı ile filtre
-    if isinstance(time_range, list) and len(time_range) == 2 and not df.empty:
-        df = df.iloc[time_range[0]:time_range[1]+1]
+    # (yalnızca kaydırıcı oynatıldığında; başka bir süzgeç değişince aralık baştan açılır)
+    selected = [min_idx, max_idx]
+    if ctx.triggered_id == "time-slider" and time_range:
+        selected = [min(time_range[0], max_idx), min(time_range[1], max_idx)]
+        df = df.iloc[selected[0]:selected[1]+1]
     # Harita
-    fig_map = px.scatter_mapbox(
-        df, lat="lat", lon="lon", color="mag", size="mag",
+    fig_map = px.scatter_map(
+        df, lat="lat", lon="lon", color="mag", size=df["mag"].clip(lower=0.1),
         hover_data=["place", "mag", "time", "source"], zoom=3,
-        mapbox_style="open-street-map"
+        map_style="open-street-map"
     )
     # Zaman serisi
     timeline = df.groupby(df["time"].dt.date).size()
     fig_timeline = px.line(x=timeline.index, y=timeline.values, labels={'x': 'Tarih', 'y': 'Deprem Adedi'})
-    return fig_map, fig_timeline, places, min_idx, max_idx, [min_idx, max_idx], marks
+    return fig_map, fig_timeline, places, min_idx, max_idx, selected, marks
 
 if __name__ == "__main__":
-    app.run_server(debug=True)
+    app.run(debug=os.environ.get("DASH_DEBUG") == "1")
